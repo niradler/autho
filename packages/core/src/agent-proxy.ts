@@ -1,5 +1,7 @@
 import { createPrivateKey, X509Certificate } from "node:crypto";
 
+import { METHODS } from "node:http";
+
 import { LeaseInputError, leaseObject } from "./lease-validation.ts";
 
 export type ProxyPolicy = {
@@ -7,7 +9,7 @@ export type ProxyPolicy = {
   cert?: string;
   key?: string;
   url: string;
-  method: "GET" | "POST";
+  method: string;
   auth: "bearer" | "x-api-key" | "api-key" | "x-goog-api-key";
 };
 
@@ -35,7 +37,7 @@ export function parseProxyPolicy(value: unknown): ProxyPolicy {
   }
   const target = new URL(url);
   if (target.username || target.password || target.protocol !== "https:") throw new LeaseInputError("Invalid proxy destination");
-  if (method !== "GET" && method !== "POST") throw new LeaseInputError("Expected GET or POST");
+  if (typeof method !== "string" || !METHODS.includes(method) || method === "CONNECT") throw new LeaseInputError("Unsupported HTTP method");
   if (auth !== "bearer" && auth !== "x-api-key" && auth !== "api-key" && auth !== "x-goog-api-key") {
     throw new LeaseInputError("Unsupported proxy authentication header");
   }
@@ -43,9 +45,10 @@ export function parseProxyPolicy(value: unknown): ProxyPolicy {
 }
 
 export function proxyBody(policy: ProxyPolicy, input: unknown): string | undefined {
-  const { data } = leaseObject(input, policy.method === "GET" ? [] : ["data"]);
-  if (policy.method === "GET") return undefined;
-  if (!data || typeof data !== "object" || Array.isArray(data)) throw new LeaseInputError("POST requires a JSON object in data");
+  const noBody = ["GET", "HEAD", "TRACE"].includes(policy.method);
+  const { data } = leaseObject(input, noBody ? [] : ["data"]);
+  if (data === undefined) return undefined;
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new LeaseInputError("Expected a JSON object in data");
   return JSON.stringify(data);
 }
 
@@ -80,7 +83,7 @@ export async function forwardProxy(policy: ProxyPolicy, token: string, body: str
     const response = await fetch(policy.url, {
       method: policy.method, body, redirect: "error", signal: controller.signal,
       // Never reuse a connection authenticated with a different grant's client certificate.
-      keepalive: false,
+      keepalive: false, proxy: false,
       tls: { rejectUnauthorized: true, ca: policy.ca, cert: policy.cert, key: policy.key },
       headers: {
         accept: "application/json", "x-request-id": requestId,
@@ -88,7 +91,7 @@ export async function forwardProxy(policy: ProxyPolicy, token: string, body: str
         ...(policy.auth === "bearer" ? { authorization: "Bearer " + token } : { [policy.auth]: token }),
       },
     });
-    return { status: response.status, data: await readResult(response, token), requestId };
+    return { status: response.status, data: policy.method === "HEAD" ? null : await readResult(response, token), requestId };
   } finally {
     clearTimeout(timer);
     controller.abort();

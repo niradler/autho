@@ -50,6 +50,7 @@ async function main(): Promise<void> {
   }
 
   await startDaemonServer({
+    proxyConfig: getString(args.options, "proxy-config"),
     host: getString(args.options, "host") ?? "127.0.0.1",
     port: Number(getString(args.options, "port") ?? "0"),
     statePath: resolve(getString(args.options, "state-file") ?? defaultDaemonStatePath()),

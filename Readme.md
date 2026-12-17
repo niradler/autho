@@ -29,6 +29,7 @@ Or download a standalone binary for macOS, Linux or Windows from [GitHub Release
 - Groups: put each secret in at most one group (`homelab`, `work`) and list, filter or jump to it from the CLI, TUI, web UI and command palette
 - Vault seal: edits made to the SQLite file outside autho are detected and block agent access
 - Local daemon unlock flow for repeated agent tasks
+- Persistent HTTP and HTTPS proxy with lease-based header and query injection
 - Local-only web UI with everything the CLI and TUI can do: secrets, links, groups, OTP, leases, audit, settings, passkeys. It also runs alongside the TUI while the TUI is open
 - Native OS secret store integration (macOS Keychain, Linux Secret Service, Windows Credential Manager)
 
@@ -412,67 +413,44 @@ memory can bypass it. Isolate untrusted agents from those resources. Provider-si
 temporary credentials or a service-specific proxy are needed to enforce expiry on
 external use without handing out the underlying secret.
 
-### Proxy-only access for agents
+### Persistent proxy for agents
 
-Use a proxy grant when a tool needs to call an API without reading the provider
-token. Start `autho daemon serve` as the owner. Choose a trusted HTTPS operation
-and a password secret containing its API token. Capture the output privately.
-The result includes the lease `id` and a short-lived `leaseKey`.
-
-```bash
-autho proxy create --secret github --url https://api.github.com/user \
-  --method GET --auth bearer --ttl 300 --json
-```
-
-Choose `bearer` for Authorization or one of `x-api-key`, `api-key` and
-`x-goog-api-key` for a raw header. For private PKI add `--ca-file ca.pem`.
-For upstream mTLS add `--client-cert-file client-chain.pem --client-key-file client.key`.
-Use matching PEM files and an unencrypted private key readable only by the owner.
-The owner CLI sends the PEM data to the local daemon at issuance. The grant lives
-in memory until expiration, revocation or restart. Reissue to rotate certificates.
-Server certificate and hostname verification stay enabled.
-
-Deliver only the proxy key through `AUTHO_LEASE_KEY` or a protected
-`--lease-key-file`. Keep the vault, daemon admin state, owner keyring and PEM
-files outside the agent's reach. The agent needs the public daemon endpoint
-file (`<state-file>.endpoint.json`) and loopback connectivity.
+Use one loopback proxy for multiple tools and services. The daemon injects provider
+tokens from the vault. A **proxy-only lease** can authorize requests but cannot
+read secrets or render environment mappings. Keep the daemon and private key
+under the owner's OS account.
 
 ```bash
-# Agent, with AUTHO_LEASE_KEY supplied securely
-autho proxy request
-autho proxy exec -- curl -sS https://api.github.com/user
-
-# For a separately approved POST operation
-printf '%s' '{"message":"hello"}' | autho proxy request --stdin
-
-# Owner
-autho audit list --lease <id>
-autho lease revoke --lease <id>
+# Owner, in a private directory outside the repo
+autho proxy init --config proxy.json --host api.example.com --host data.example.com --port 8080
+# Edit the generated rules to reference your vault entries.
+autho proxy check --config proxy.json
+autho proxy serve --config proxy.json
 ```
 
-- `proxy request` returns JSON with `status`, `data` and `requestId`. Check
-  the upstream status. Error bodies and response headers are withheld.
-- `proxy exec` needs OpenSSL 1.1.1+ on PATH. It starts an authenticated loopback
-  HTTP/1.1 proxy for one child, sets uppercase and lowercase HTTP_PROXY and
-  HTTPS_PROXY, and clears bypass lists. The child receives a temporary proxy
-  password and a public, host-specific certificate. Trust is scoped to the
-  child via NODE_EXTRA_CA_CERTS, SSL_CERT_FILE, REQUESTS_CA_BUNDLE and
-  CURL_CA_BUNDLE. With Windows Schannel curl, pass `--cacert` using the child's
-  CURL_CA_BUNDLE path. Never disable verification or install a system CA.
-- Clients must support authenticated proxy URLs and the supplied certificate.
-  HTTPS CONNECT terminates locally for the approved host. Plain HTTP to the
-  matching URL travels in cleartext on loopback and is upgraded to HTTPS
-  upstream. Prefer HTTPS. Other proxy destinations are denied. Tools that
-  ignore proxy settings can still make direct calls without Autho credentials.
-- Both modes pin the exact method, path and query. Use only non-secret URLs.
-  The agent controls the POST JSON object. Incoming headers are discarded.
-  Requests must fit the daemon's 128 KiB envelope. Successful responses are
-  JSON up to 1 MiB or HTTP 204. No redirects, streaming or arbitrary tunnels.
-- Approve only trusted endpoints whose **entire operation** is safe to delegate.
-  Avoid debug, echo, arbitrary forwarding and credential-issuing APIs. Autho
-  blocks literal token echoes, but a service can transform or disclose credentials
-  or return sensitive data. Revocation cannot undo a request already dispatched.
-  Run untrusted agents under separate OS permissions. Proxying is not a sandbox.
+In another owner terminal, issue a lease. The secret references are vault entry
+names. Capture the JSON privately and deliver only `leaseKey` to the agent.
+
+```bash
+autho lease create --proxy-only --secret "$API_SECRET_REF" --secret "$DATA_SECRET_REF" --ttl 900 --json
+```
+
+With the proxy key supplied through `AUTHO_LEASE_KEY` or `--lease-key-file`,
+run a proxy-aware tool. Autho sets `HTTP_PROXY`, `HTTPS_PROXY` and the lowercase
+variants for the child. Ordinary requests use the route's automatic mappings.
+
+```bash
+autho proxy exec -- curl -sS https://api.example.com/items
+
+# Select a mapping the owner enabled for this route
+autho proxy exec -- curl -sS https://api.example.com/items \
+  -H 'Autho-Secrets: key1,key2' -H 'Autho-Headers: Authorization,X-API-Key'
+```
+
+See the [proxy guide](PROXY.md) for a working rule set, permanent client settings,
+query parameters, TLS and mTLS, permissions, client compatibility and security limits.
+Use only trusted APIs. A service can disclose data or issue new credentials.
+
 
 ### Existing Owner-Authenticated Leases
 

@@ -23,7 +23,8 @@ import {
   leaseKeyRequest,
   type LeaseKeyInfo,
 } from "../../../packages/core/src/daemon.ts";
-import { runProxyCommand } from "./proxy-command.ts";
+import { loadProxyConfig, proxyAccess } from "../../../packages/core/src/proxy-routes.ts";
+import { initProxy, runProxyCommand } from "./proxy-command.ts";
 import { parseProxyPolicy } from "../../../packages/core/src/agent-proxy.ts";
 import { LeaseKeyring } from "../../../packages/core/src/lease-keyring.ts";
 import {
@@ -733,10 +734,14 @@ function help(): string {
     "  lease create --secret <ref> [--secret <ref>] [--ttl <seconds>] [--name <v>] [--no-links] [--vault <path>] [--json]",
     "  lease create --key --secret <ref> --ttl <seconds> [--name <v>] [--state-file <path>] [--json]",
     "  lease key --lease <id> [--state-file <path>] [--json]   Issue/replace a key for an existing lease",
-    "  proxy create --secret <ref> --url <https-url> --method GET|POST --auth bearer|x-api-key|api-key|x-goog-api-key --ttl <seconds>",
+    "  proxy init --config <path> --host <hostname> [--host <hostname>] [--port 8080]",
+    "  proxy check --config <path>",
+    "  proxy serve --config <path> [--vault <path>] [--state-file <path>]",
+    "  lease create --proxy-only --secret <ref> [--secret <ref>] --ttl <seconds> [--route <name>] [--fallback deny|passthrough]",
+    "  proxy create --secret <ref> --url <https-url> --method <verb> --auth bearer|x-api-key|api-key|x-goog-api-key --ttl <seconds>",
     "  Optional upstream TLS: --ca-file <pem> --client-cert-file <pem> --client-key-file <pem>",
     "  proxy exec -- <command>  Set HTTP_PROXY and HTTPS_PROXY for a child process",
-    "  proxy request [--stdin]  Use AUTHO_LEASE_KEY or --lease-key-file. POST reads JSON from stdin.",
+    "  proxy request [--stdin]  Use AUTHO_LEASE_KEY or --lease-key-file. Use --stdin for a JSON body.",
     "  Agent credentials: AUTHO_LEASE_KEY, --lease-key-file <path>, or --lease-keyring <lease-id>",
     "  Lease keys support secrets get, otp code, env render, exec, lease show; never need master credentials.",
     "  lease show --lease <id> [--vault <path>] [--json]",
@@ -830,6 +835,17 @@ async function main(): Promise<void> {
   const projectFile = explicitProjectFile ?? (existsSync(fallbackProjectFile) ? fallbackProjectFile : undefined);
   if (process.env.AUTHO_LEASE_KEY !== undefined || args.options["lease-key-file"] !== undefined || args.options["lease-keyring"] !== undefined) {
     await runLeaseKeyCommand(args, statePath, projectFile, jsonMode);
+    return;
+  }
+  if (scope === Scope.Proxy && (action === Action.Init || action === "check" || action === Action.Serve)) {
+    const path = absolutePath(required(getString(args, "config"), "--config"));
+    if (action === Action.Init) initProxy(path, getStrings(args, "host"), Number(getString(args, "port") ?? "8080"));
+    if (action === Action.Serve) {
+      await startDaemonServer({ host: "127.0.0.1", port: 0, proxyConfig: path, statePath, vaultPath: absolutePath(vaultPath) });
+    } else {
+      const config = loadProxyConfig(path);
+      output({ port: config.port, fallback: config.fallback, routes: config.routes.map(route => route.name) }, jsonMode);
+    }
     return;
   }
   if (scope === Scope.Proxy && action !== Action.Create) throw new Error("Use proxy create or supply AUTHO_LEASE_KEY or --lease-key-file for proxy request");
@@ -1053,6 +1069,7 @@ async function main(): Promise<void> {
   if (scope === Scope.Daemon && action === Action.Serve) {
     await startDaemonServer({
       host: getString(args, "host") ?? "127.0.0.1",
+      proxyConfig: getString(args, "proxy-config"),
       port: Number(getString(args, "port") ?? "0"),
       statePath,
       vaultPath: absolutePath(vaultPath),
@@ -1082,6 +1099,24 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (scope === Scope.Lease && (args.options.route !== undefined || args.options.fallback !== undefined) && !getBoolean(args, "proxy-only")) {
+    throw new Error("Route permissions require lease create --proxy-only");
+  }
+  if (scope === Scope.Lease && args.options["proxy-only"] !== undefined) {
+    if (action !== Action.Create || !getBoolean(args, "proxy-only") || args.options.key !== undefined) {
+      throw new Error("Use lease create --proxy-only without --key");
+    }
+    const access = proxyAccess({
+      routes: args.options.route === undefined ? undefined : getStrings(args, "route"),
+      fallback: args.options.fallback,
+    });
+    output(await daemonIssueLeaseKey({
+      credentials: await resolveUnlockCredentials(vaultPath, args, password),
+      access, remember: false, name: getString(args, "name") ?? "proxy", secretRefs: getStrings(args, "secret"),
+      statePath, ttlSeconds: leaseTtl(args),
+    }), jsonMode);
+    return;
+  }
   if (scope === Scope.Lease && (action === Action.Key || (action === Action.Create && getBoolean(args, "key")))) {
     const credentials = await resolveUnlockCredentials(vaultPath, args, password);
     output(await daemonIssueLeaseKey({
