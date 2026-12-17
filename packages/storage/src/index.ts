@@ -210,6 +210,8 @@ export class AuthoDatabase {
 
   private migrate(): void {
     this.db.exec(`
+      -- A daemon sweep and a CLI request can open the same WAL during recovery.
+      PRAGMA busy_timeout = 1000;
       PRAGMA journal_mode = WAL;
 
       CREATE TABLE IF NOT EXISTS meta (

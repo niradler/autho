@@ -4,6 +4,7 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { AuthoDatabase } from "../../storage/src/index.ts";
 import { randomId } from "../../crypto/src/index.ts";
 import { VaultService, VaultSession, type EnvMapping, type LeaseState, type VaultStatus } from "./index.ts";
+import { forwardProxy, parseProxyPolicy, proxyBody, type ProxyPolicy } from "./agent-proxy.ts";
 import { LeaseKeyring } from "./lease-keyring.ts";
 import { LeaseKeyRegistry } from "./lease-keys.ts";
 import { LeaseInputError, leaseObject, parseLeaseIssue, parseLeaseMappings, type LeaseIssueInput } from "./lease-validation.ts";
@@ -378,7 +379,7 @@ export async function startDaemonServer(options: ServeOptions): Promise<void> {
             return fail("Lease key invalidated; OS keyring cleanup pending", 503);
           }
         }
-        if (url.pathname === "/lease/issue") {
+        if (url.pathname === "/lease/issue" || url.pathname === "/lease/proxy-issue") {
           if (auth(request)) return fail("Unauthorized daemon request", 401);
           if (issuing) return fail("Lease issuance is busy; retry shortly", 429);
           issuing = true;
@@ -386,7 +387,13 @@ export async function startDaemonServer(options: ServeOptions): Promise<void> {
           let createdLeaseId: string | undefined;
           let issuedLeaseId: string | undefined;
           try {
-            const input = parseLeaseIssue(await request.json());
+            const raw: unknown = await request.json();
+            const proxyIssue = url.pathname === "/lease/proxy-issue" ? leaseObject(raw, ["lease", "policy"]) : undefined;
+            const proxy = proxyIssue ? parseProxyPolicy(proxyIssue.policy) : undefined;
+            const input = parseLeaseIssue(proxyIssue ? proxyIssue.lease : raw);
+            if (proxy && (input.remember || input.leaseId || input.secretRefs?.length !== 1)) {
+              throw new LeaseInputError("Proxy requires one secret and a new, unsaved grant");
+            }
             if (stopping || !ownsState()) throw new Error("Daemon is stopping");
             vaultSession = VaultService.unlock(options.vaultPath, {
               ...input.credentials,
@@ -404,7 +411,7 @@ export async function startDaemonServer(options: ServeOptions): Promise<void> {
             }
             await keyring.forget(leaseId);
             if (stopping || !ownsState()) throw new Error("Daemon is stopping");
-            const issued = leaseKeys.issue(vaultSession, leaseId, options.vaultPath);
+            const issued = leaseKeys.issue(vaultSession, leaseId, options.vaultPath, proxy);
             issuedLeaseId = leaseId;
             if (input.remember) await keyring.save(leaseId, issued.lease.expiresAt, issued.leaseKey);
             if (stopping || !ownsState()) throw new Error("Daemon is stopping");
@@ -425,7 +432,8 @@ export async function startDaemonServer(options: ServeOptions): Promise<void> {
 
         const grant = leaseKeys.get(getBearerToken(request));
         if (!grant) return fail("Invalid or expired lease key", 401);
-        if (url.pathname !== "/lease/env" && url.pathname !== "/lease/show") return fail("Forbidden lease operation", 403);
+        const allowedPaths = grant.proxy ? ["/lease/proxy", "/lease/proxy-info"] : ["/lease/env", "/lease/show"];
+        if (!allowedPaths.includes(url.pathname)) return fail("Forbidden lease operation", 403);
         const rootKey = Buffer.from(grant.rootKey);
         let vaultSession: VaultSession | undefined;
         try {
@@ -436,6 +444,28 @@ export async function startDaemonServer(options: ServeOptions): Promise<void> {
             source: "daemon",
           });
           if (stopping || !ownsState() || leaseKeys.expired(grant) || leaseKeys.get(getBearerToken(request)) !== grant) return fail("Invalid or expired lease key", 401);
+          if (grant.proxy) {
+            if (url.pathname === "/lease/proxy-info") {
+              leaseObject(body, []);
+              vaultSession.inspectLeaseKey(grant);
+              return json({ url: grant.proxy.url, method: grant.proxy.method });
+            }
+            const payload = proxyBody(grant.proxy, body);
+            const token = vaultSession.proxyToken(grant, requestId);
+            // Release the vault before waiting for the upstream.
+            const closing = closeSessionAndRecordSeal(grant.vaultPath, vaultSession);
+            vaultSession = undefined;
+            rootKey.fill(0);
+            try {
+              const result = await forwardProxy(grant.proxy, token, payload, requestId);
+              if (stopping || !ownsState() || leaseKeys.get(getBearerToken(request)) !== grant) return fail("Invalid or expired lease key", 401);
+              return json(result);
+            } catch {
+              return fail("Proxy request failed", 502);
+            } finally {
+              await closing;
+            }
+          }
           if (url.pathname === "/lease/show") {
             leaseObject(body, []);
             return json(vaultSession.inspectLeaseKey(grant));
@@ -630,29 +660,33 @@ export async function daemonRevokeLeaseKey(options: DaemonClientOptions & { leas
   await daemonRequest(state, "/lease/revoke-key", { leaseId: options.leaseId });
 }
 
-export async function daemonIssueLeaseKey(options: DaemonClientOptions & LeaseIssueInput): Promise<LeaseKeyIssueResult> {
+export async function daemonIssueLeaseKey(options: DaemonClientOptions & LeaseIssueInput & { proxy?: ProxyPolicy }): Promise<LeaseKeyIssueResult> {
   const state = readDaemonState(options.statePath);
   if (!state) throw new Error("Start the Autho daemon before issuing a lease key");
   const { password, totp, recovery, passkey } = options.credentials;
-  return daemonRequest(state, "/lease/issue", {
+  const lease = {
     credentials: { password, totp, recovery, passkey },
     leaseId: options.leaseId,
     name: options.name,
     remember: options.remember,
     secretRefs: options.secretRefs,
     ttlSeconds: options.ttlSeconds,
-  });
+  };
+  return options.proxy
+    ? daemonRequest(state, "/lease/proxy-issue", { lease, policy: options.proxy })
+    : daemonRequest(state, "/lease/issue", lease);
 }
 
-export async function leaseKeyRequest<T>(options: DaemonClientOptions & { leaseKey: string; path: "/lease/env" | "/lease/show"; mappings?: EnvMapping[] }): Promise<T> {
-  if (!/^autho_lease_[a-f0-9]{64}$/.test(options.leaseKey)) throw new Error("Invalid lease key");
+export async function leaseKeyRequest<T>(options: DaemonClientOptions & { leaseKey: string; path: "/lease/env" | "/lease/show" | "/lease/proxy" | "/lease/proxy-info"; data?: unknown; mappings?: EnvMapping[] }): Promise<T> {
+  const pattern = options.path.startsWith("/lease/proxy") ? /^autho_proxy_[a-f0-9]{64}$/ : /^autho_lease_[a-f0-9]{64}$/;
+  if (!pattern.test(options.leaseKey)) throw new Error("Invalid lease key");
   const path = `${options.statePath}.endpoint.json`;
   if (!existsSync(path)) throw new Error("Autho daemon endpoint not found; start the daemon and issue a lease key");
   const endpoint: unknown = JSON.parse(readFileSync(path, "utf8"));
   const port = (endpoint as { port?: unknown } | null)?.port;
   if (!Number.isInteger(port) || (port as number) < 1 || (port as number) > 65535) throw new Error("Invalid daemon endpoint");
   const response = await fetch(`http://127.0.0.1:${port}${options.path}`, {
-    body: JSON.stringify(options.path === "/lease/show" ? {} : { mappings: options.mappings }),
+    body: JSON.stringify(options.path === "/lease/proxy" ? { data: options.data } : options.path === "/lease/show" ? {} : { mappings: options.mappings }),
     headers: { authorization: `Bearer ${options.leaseKey}`, "content-type": "application/json" },
     method: "POST",
     redirect: "error",

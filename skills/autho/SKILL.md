@@ -11,6 +11,17 @@ Encrypted local vault (npm `autho`, needs Bun ≥ 1.3.10). This file covers how 
 autho --version || npm install -g autho@latest
 ```
 
+## Proxy grants
+
+When the owner supplies a proxy grant through `AUTHO_LEASE_KEY` or a protected
+`--lease-key-file`, use `autho proxy request` for the approved GET or pipe a JSON
+object into `autho proxy request --stdin` for POST. Check the returned `status`.
+For a proxy-aware tool, use `autho proxy exec -- <command>`. It sets HTTP_PROXY,
+HTTPS_PROXY and temporary certificate trust for the child. Keep TLS verification
+enabled. Use only the approved URL and method. Never print the grant, proxy
+environment or credentials. If access is denied, ask the owner to check the grant.
+Do not fall back to vault unlock or secret reads.
+
 ## Unlocking without prompts
 
 Agents run non-interactively. The password is taken from, in order: `--password`, `AUTHO_MASTER_PASSWORD`, the OS keychain (if the user saved it), then a TTY prompt.
@@ -34,7 +45,7 @@ autho file encrypt --input creds.json          # → creds.json.autho; decrypt n
 autho files encrypt --input ./dir              # → dir.autho-folder
 ```
 
-## Injecting secrets (preferred)
+## Injecting secrets when the child needs raw values
 
 Keep values out of your context, logs and shell history: inject them into the process that needs them.
 

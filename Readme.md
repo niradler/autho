@@ -412,6 +412,68 @@ memory can bypass it. Isolate untrusted agents from those resources. Provider-si
 temporary credentials or a service-specific proxy are needed to enforce expiry on
 external use without handing out the underlying secret.
 
+### Proxy-only access for agents
+
+Use a proxy grant when a tool needs to call an API without reading the provider
+token. Start `autho daemon serve` as the owner. Choose a trusted HTTPS operation
+and a password secret containing its API token. Capture the output privately.
+The result includes the lease `id` and a short-lived `leaseKey`.
+
+```bash
+autho proxy create --secret github --url https://api.github.com/user \
+  --method GET --auth bearer --ttl 300 --json
+```
+
+Choose `bearer` for Authorization or one of `x-api-key`, `api-key` and
+`x-goog-api-key` for a raw header. For private PKI add `--ca-file ca.pem`.
+For upstream mTLS add `--client-cert-file client-chain.pem --client-key-file client.key`.
+Use matching PEM files and an unencrypted private key readable only by the owner.
+The owner CLI sends the PEM data to the local daemon at issuance. The grant lives
+in memory until expiration, revocation or restart. Reissue to rotate certificates.
+Server certificate and hostname verification stay enabled.
+
+Deliver only the proxy key through `AUTHO_LEASE_KEY` or a protected
+`--lease-key-file`. Keep the vault, daemon admin state, owner keyring and PEM
+files outside the agent's reach. The agent needs the public daemon endpoint
+file (`<state-file>.endpoint.json`) and loopback connectivity.
+
+```bash
+# Agent, with AUTHO_LEASE_KEY supplied securely
+autho proxy request
+autho proxy exec -- curl -sS https://api.github.com/user
+
+# For a separately approved POST operation
+printf '%s' '{"message":"hello"}' | autho proxy request --stdin
+
+# Owner
+autho audit list --lease <id>
+autho lease revoke --lease <id>
+```
+
+- `proxy request` returns JSON with `status`, `data` and `requestId`. Check
+  the upstream status. Error bodies and response headers are withheld.
+- `proxy exec` needs OpenSSL 1.1.1+ on PATH. It starts an authenticated loopback
+  HTTP/1.1 proxy for one child, sets uppercase and lowercase HTTP_PROXY and
+  HTTPS_PROXY, and clears bypass lists. The child receives a temporary proxy
+  password and a public, host-specific certificate. Trust is scoped to the
+  child via NODE_EXTRA_CA_CERTS, SSL_CERT_FILE, REQUESTS_CA_BUNDLE and
+  CURL_CA_BUNDLE. With Windows Schannel curl, pass `--cacert` using the child's
+  CURL_CA_BUNDLE path. Never disable verification or install a system CA.
+- Clients must support authenticated proxy URLs and the supplied certificate.
+  HTTPS CONNECT terminates locally for the approved host. Plain HTTP to the
+  matching URL travels in cleartext on loopback and is upgraded to HTTPS
+  upstream. Prefer HTTPS. Other proxy destinations are denied. Tools that
+  ignore proxy settings can still make direct calls without Autho credentials.
+- Both modes pin the exact method, path and query. Use only non-secret URLs.
+  The agent controls the POST JSON object. Incoming headers are discarded.
+  Requests must fit the daemon's 128 KiB envelope. Successful responses are
+  JSON up to 1 MiB or HTTP 204. No redirects, streaming or arbitrary tunnels.
+- Approve only trusted endpoints whose **entire operation** is safe to delegate.
+  Avoid debug, echo, arbitrary forwarding and credential-issuing APIs. Autho
+  blocks literal token echoes, but a service can transform or disclose credentials
+  or return sensitive data. Revocation cannot undo a request already dispatched.
+  Run untrusted agents under separate OS permissions. Proxying is not a sandbox.
+
 ### Existing Owner-Authenticated Leases
 
 The original `lease create` (without `--key`) and `exec --lease <id>` flows remain
@@ -472,4 +534,4 @@ autho os-secrets delete --name my-token
 
 ## Current Scope
 
-This release is intended to be stable for local-first Bun usage and parity with the legacy vault workflows. Planned future work includes proxy mode, richer agent policy management, and a fuller dashboard.
+This release is intended to be stable for local-first Bun usage and parity with the legacy vault workflows. Planned future work includes richer agent policy management and a fuller dashboard.

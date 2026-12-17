@@ -23,6 +23,8 @@ import {
   leaseKeyRequest,
   type LeaseKeyInfo,
 } from "../../../packages/core/src/daemon.ts";
+import { runProxyCommand } from "./proxy-command.ts";
+import { parseProxyPolicy } from "../../../packages/core/src/agent-proxy.ts";
 import { LeaseKeyring } from "../../../packages/core/src/lease-keyring.ts";
 import {
   AUDIT_SOURCES,
@@ -76,6 +78,7 @@ type ParsedArgs = {
 
 /** First positional: the command group. */
 enum Scope {
+  Proxy = "proxy",
   Audit = "audit",
   Config = "config",
   Daemon = "daemon",
@@ -108,6 +111,7 @@ enum Scope {
 
 /** Second (and third) positional: what to do within a scope. */
 enum Action {
+  Request = "request",
   Add = "add",
   Change = "change",
   Code = "code",
@@ -257,14 +261,36 @@ async function runLeaseKeyCommand(args: ParsedArgs, statePath: string, projectFi
   if (args.options.password !== undefined || args.options.session !== undefined || args.options.passkey !== undefined || args.options["recovery-file"] !== undefined) {
     throw new Error("Lease credentials cannot be combined with vault unlock credentials");
   }
-  const allowed = (scope === Scope.Env && action === Action.Render) || scope === Scope.Exec ||
+  const proxy = scope === Scope.Proxy && (action === Action.Request || action === Action.Exec);
+  const allowed = proxy || (scope === Scope.Env && action === Action.Render) || scope === Scope.Exec ||
     (scope === Scope.Secrets && action === Action.Get) || (scope === Scope.Otp && action === Action.Code) ||
     (scope === Scope.Lease && action === Action.Show);
-  if (!allowed) throw new Error("Lease keys allow only secrets get, otp code, env render, exec and lease show");
+  if (!allowed) throw new Error("Use a lease key for secrets get, otp code, env render, exec or lease show, or a proxy key for proxy request or proxy exec");
   let leaseKey: string;
   if (file) leaseKey = readFileSync(absolutePath(file), "utf8").trim();
   else if (saved) leaseKey = await new LeaseKeyring(statePath).load(saved);
   else leaseKey = fromEnv!;
+  if (proxy && action === Action.Exec) {
+    if (args.positionals.length !== 2 || !args.passthrough.length ||
+        Object.keys(args.options).some((key) => !["state-file", "lease-key-file"].includes(key))) {
+      throw new Error("Expected proxy exec [--lease-key-file <path>] -- <command>");
+    }
+    process.exitCode = await runProxyCommand(statePath, leaseKey, args.passthrough);
+    return;
+  }
+  if (proxy) {
+    if (args.positionals.length !== 2 || args.passthrough.length ||
+        Object.keys(args.options).some((key) => !["state-file", "json", "lease-key-file", "stdin"].includes(key))) {
+      throw new Error("Proxy request accepts only --stdin, --json, --lease-key-file and --state-file");
+    }
+    let data: unknown;
+    if (getBoolean(args, "stdin")) {
+      try { data = JSON.parse(await Bun.stdin.text()); }
+      catch { throw new Error("Expected JSON on stdin"); }
+    }
+    output(await leaseKeyRequest({ leaseKey, path: "/lease/proxy", statePath, data }), jsonMode);
+    return;
+  }
   const info = await leaseKeyRequest<LeaseKeyInfo>({ leaseKey, path: "/lease/show", statePath });
   const expectedLease = getString(args, "lease") ?? saved;
   if (expectedLease && expectedLease !== info.id) throw new Error("Lease key does not match the requested lease");
@@ -707,6 +733,10 @@ function help(): string {
     "  lease create --secret <ref> [--secret <ref>] [--ttl <seconds>] [--name <v>] [--no-links] [--vault <path>] [--json]",
     "  lease create --key --secret <ref> --ttl <seconds> [--name <v>] [--state-file <path>] [--json]",
     "  lease key --lease <id> [--state-file <path>] [--json]   Issue/replace a key for an existing lease",
+    "  proxy create --secret <ref> --url <https-url> --method GET|POST --auth bearer|x-api-key|api-key|x-goog-api-key --ttl <seconds>",
+    "  Optional upstream TLS: --ca-file <pem> --client-cert-file <pem> --client-key-file <pem>",
+    "  proxy exec -- <command>  Set HTTP_PROXY and HTTPS_PROXY for a child process",
+    "  proxy request [--stdin]  Use AUTHO_LEASE_KEY or --lease-key-file. POST reads JSON from stdin.",
     "  Agent credentials: AUTHO_LEASE_KEY, --lease-key-file <path>, or --lease-keyring <lease-id>",
     "  Lease keys support secrets get, otp code, env render, exec, lease show; never need master credentials.",
     "  lease show --lease <id> [--vault <path>] [--json]",
@@ -802,6 +832,7 @@ async function main(): Promise<void> {
     await runLeaseKeyCommand(args, statePath, projectFile, jsonMode);
     return;
   }
+  if (scope === Scope.Proxy && action !== Action.Create) throw new Error("Use proxy create or supply AUTHO_LEASE_KEY or --lease-key-file for proxy request");
   let password = getString(args, "password") ?? process.env.AUTHO_MASTER_PASSWORD;
 
   // Fall back to OS secret store before prompting interactively
@@ -829,7 +860,7 @@ async function main(): Promise<void> {
   // Auto-prompt for password when running interactively and no --password/env var
   if (!password && process.stdin.isTTY && !wantsPasskey(args)) {
     const needsPassword = ([
-      Scope.Secrets, Scope.Otp, Scope.Lease, Scope.Env, Scope.Exec,
+      Scope.Proxy, Scope.Secrets, Scope.Otp, Scope.Lease, Scope.Env, Scope.Exec,
       Scope.File, Scope.Files, Scope.Audit, Scope.Import, Scope.Recovery, Scope.Unlock,
       Scope.Link, Scope.Unlink, Scope.Vault, Scope.Groups,
     ] as string[]).includes(scope ?? "");
@@ -1031,6 +1062,23 @@ async function main(): Promise<void> {
 
   if (scope === Scope.Daemon && action === Action.Status) {
     output(await daemonStatus({ statePath }), jsonMode);
+    return;
+  }
+
+  if (scope === Scope.Proxy && action === Action.Create) {
+    const pem = (option: string) => args.options[option] === undefined ? undefined :
+      readFileSync(absolutePath(required(getString(args, option), "--" + option)), "utf8");
+    const proxy = parseProxyPolicy({
+      url: getString(args, "url"), method: args.options.method, auth: args.options.auth,
+      ca: pem("ca-file"), cert: pem("client-cert-file"), key: pem("client-key-file"),
+    });
+    const secret = required(getString(args, "secret"), "--secret");
+    const ttlSeconds = requirePositiveInt(required(getString(args, "ttl"), "--ttl"), "--ttl");
+    const credentials = await resolveUnlockCredentials(vaultPath, args, password);
+    output(await daemonIssueLeaseKey({
+      credentials, name: getString(args, "name") ?? "proxy", proxy, remember: false,
+      secretRefs: [secret], statePath, ttlSeconds,
+    }), jsonMode);
     return;
   }
 
@@ -1500,7 +1548,7 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((error) => {
+await main().catch((error) => {
   const message = error instanceof Error ? error.message : String(error);
   console.error(message);
   process.exit(1);
