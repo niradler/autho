@@ -113,6 +113,31 @@ By default, Autho stores everything under `~/.autho/`:
 
 Override with `AUTHO_HOME` or `--vault <path>`.
 
+## Agent proxy
+
+Use a proxy-only lease when a tool needs an API without direct access to its
+provider token. The owner sets the allowed hosts, methods, header and query
+mappings in a private configuration file. Run the following in a private
+directory. Initialization requires OpenSSL 1.1.1 or newer.
+
+```sh
+autho proxy init --config proxy.json --host api.example.com --port 8080
+# Edit proxy.json to select the vault entry and restrict the allowed routes.
+autho proxy check --config proxy.json
+autho proxy serve --config proxy.json
+```
+
+In another owner terminal, issue a lease with
+`autho lease create --proxy-only --secret "$API_SECRET_REF" --ttl 900 --json`.
+Supply only the resulting lease key to the agent through a protected file or
+`AUTHO_LEASE_KEY`. Run `autho proxy exec -- <command>` to set HTTP_PROXY,
+HTTPS_PROXY and local certificate trust for a proxy-aware child. The child can
+reuse the lease until expiry or revocation. Isolate owner state and private
+keys from the agent. Only delegate trusted endpoints.
+
+See the [proxy guide](https://github.com/niradler/autho/blob/v3.5.0/PROXY.md)
+for multiple keys, certificate rotation, mTLS and client setup.
+
 ## Agent Usage
 
 Humans can approve exact secrets for an agent without sharing their master password:
