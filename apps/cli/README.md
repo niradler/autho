@@ -10,7 +10,7 @@ Autho stores secrets in an encrypted SQLite vault on your machine. No cloud, no 
 bun install -g autho
 ```
 
-Requires **Bun 1.3.10+**. Standalone binaries for macOS, Linux and Windows are on [GitHub Releases](https://github.com/niradler/autho/releases), and the web UI runs in Docker:
+Requires **Bun 1.4.4+**. Standalone binaries for macOS, Linux and Windows are on [GitHub Releases](https://github.com/niradler/autho/releases), and the web UI runs in Docker:
 
 ```bash
 docker run --rm -it -v autho-data:/data niradler/autho init

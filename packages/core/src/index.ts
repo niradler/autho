@@ -2068,13 +2068,21 @@ export class VaultSession {
     return injected.env;
   }
 
-  approveLeaseKey(id: string): { coverage: LeaseCoverage[]; lease: LeaseState } {
+  approveLeaseKey(id: string, proxy?: { method: string; url: string }, access?: { routes?: string[]; fallback?: string }): { coverage: LeaseCoverage[]; lease: LeaseState } {
     return this.db.immediateTransaction(() => {
       this.requireIntactSeal();
       this.getActiveLeaseOrThrow(id);
       const approved = this.showLease(id);
       if (approved.coverage.length === 0) throw new Error("Lease has no available secrets");
+      if (proxy && (approved.coverage.length !== 1 || approved.coverage[0].type !== "password")) {
+        throw new Error("Proxy requires one password secret");
+      }
+      if (access && approved.coverage.some(secret => secret.type !== "password" || secret.via)) {
+        throw new Error("Proxy leases require directly selected password secrets");
+      }
       this.audit("lease.key_issued", "lease", id, "Lease key issued", {
+        ...(access ? { mode: "proxy-only", routes: access.routes, fallback: access.fallback } : {}),
+        ...(proxy ? { mode: "proxy", method: proxy.method, origin: new URL(proxy.url).origin } : {}),
         expiresAt: approved.lease.expiresAt,
         secretIds: approved.coverage.map((secret) => secret.id),
       }, id);
@@ -2093,6 +2101,24 @@ export class VaultSession {
         id: lease.id,
       };
     });
+  }
+
+  proxyValues(grant: { expiresAt: string; leaseId: string; secretIds: readonly string[] }, ids: string[], requestId: string, route: string): string[] {
+    const mappings = ids.map((secretRef, index) => ({ envName: "KEY_" + index, secretRef }));
+    const values = mappings.length ? this.buildEnv(mappings, grant.leaseId, grant).env : {};
+    if (!mappings.length) this.inspectLeaseKey(grant);
+    this.audit("proxy.requested", "lease", grant.leaseId, "Proxy request authorized", {
+      requestId, route, secretIds: ids,
+    }, grant.leaseId);
+    return mappings.map(mapping => values[mapping.envName]);
+  }
+
+  proxyToken(grant: { expiresAt: string; leaseId: string; secretIds: readonly string[] }, requestId: string): string {
+    const injected = this.buildEnv([{ envName: "TOKEN", secretRef: grant.secretIds[0] }], grant.leaseId, grant);
+    this.audit("proxy.requested", "lease", grant.leaseId, "Proxy request authorized", {
+      requestId, secretId: grant.secretIds[0],
+    }, grant.leaseId);
+    return injected.env.TOKEN;
   }
 
   renderLeaseEnv(mappings: EnvMapping[], grant: { expiresAt: string; leaseId: string; secretIds: readonly string[] }): Record<string, string> {

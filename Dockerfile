@@ -8,7 +8,7 @@
 # localhost and nothing else, and the vault should not be reachable from the LAN.
 
 # The build always runs natively and cross-compiles for the target arch.
-FROM --platform=$BUILDPLATFORM oven/bun:1.4.2 AS build
+FROM --platform=$BUILDPLATFORM oven/bun:1.4.4 AS build
 ARG TARGETARCH
 WORKDIR /src
 # .dockerignore keeps vaults, .env files, node_modules and build output out of the context.

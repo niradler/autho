@@ -29,6 +29,7 @@ Or download a standalone binary for macOS, Linux or Windows from [GitHub Release
 - Groups: put each secret in at most one group (`homelab`, `work`) and list, filter or jump to it from the CLI, TUI, web UI and command palette
 - Vault seal: edits made to the SQLite file outside autho are detected and block agent access
 - Local daemon unlock flow for repeated agent tasks
+- Persistent HTTP and HTTPS proxy with lease-based header and query injection
 - Local-only web UI with everything the CLI and TUI can do: secrets, links, groups, OTP, leases, audit, settings, passkeys. It also runs alongside the TUI while the TUI is open
 - Native OS secret store integration (macOS Keychain, Linux Secret Service, Windows Credential Manager)
 
@@ -63,7 +64,7 @@ Current at-rest boundary for this release:
 
 ## Requirements
 
-- Bun `1.3.10` or newer
+- Bun `1.4.4` or newer
 - Windows, macOS, or Linux
 
 ## Quick Start
@@ -412,6 +413,45 @@ memory can bypass it. Isolate untrusted agents from those resources. Provider-si
 temporary credentials or a service-specific proxy are needed to enforce expiry on
 external use without handing out the underlying secret.
 
+### Persistent proxy for agents
+
+Use one loopback proxy for multiple tools and services. The daemon injects provider
+tokens from the vault. A **proxy-only lease** can authorize requests but cannot
+read secrets or render environment mappings. Keep the daemon and private key
+under the owner's OS account.
+
+```bash
+# Owner, in a private directory outside the repo
+autho proxy init --config proxy.json --host api.example.com --host data.example.com --port 8080
+# Edit the generated rules to reference your vault entries.
+autho proxy check --config proxy.json
+autho proxy serve --config proxy.json
+```
+
+In another owner terminal, issue a lease. The secret references are vault entry
+names. Capture the JSON privately and deliver only `leaseKey` to the agent.
+
+```bash
+autho lease create --proxy-only --secret "$API_SECRET_REF" --secret "$DATA_SECRET_REF" --ttl 900 --json
+```
+
+With the proxy key supplied through `AUTHO_LEASE_KEY` or `--lease-key-file`,
+run a proxy-aware tool. Autho sets `HTTP_PROXY`, `HTTPS_PROXY` and the lowercase
+variants for the child. Ordinary requests use the route's automatic mappings.
+
+```bash
+autho proxy exec -- curl -sS https://api.example.com/items
+
+# Select a mapping the owner enabled for this route
+autho proxy exec -- curl -sS https://api.example.com/items \
+  -H 'Autho-Secrets: key1,key2' -H 'Autho-Headers: Authorization,X-API-Key'
+```
+
+See the [proxy guide](PROXY.md) for a working rule set, permanent client settings,
+query parameters, TLS and mTLS, permissions, client compatibility and security limits.
+Use only trusted APIs. A service can disclose data or issue new credentials.
+
+
 ### Existing Owner-Authenticated Leases
 
 The original `lease create` (without `--key`) and `exec --lease <id>` flows remain
@@ -472,4 +512,4 @@ autho os-secrets delete --name my-token
 
 ## Current Scope
 
-This release is intended to be stable for local-first Bun usage and parity with the legacy vault workflows. Planned future work includes proxy mode, richer agent policy management, and a fuller dashboard.
+This release is intended to be stable for local-first Bun usage and parity with the legacy vault workflows. Planned future work includes richer agent policy management and a fuller dashboard.

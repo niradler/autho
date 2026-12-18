@@ -5,11 +5,25 @@ description: Use autho, a local-first secret manager for coding agents and human
 
 # autho
 
-Encrypted local vault (npm `autho`, needs Bun ≥ 1.3.10). This file covers how to use it well; for exact flags run `autho help` — don't guess them.
+Encrypted local vault (npm `autho`, needs Bun ≥ 1.4.4). This file covers how to use it well; for exact flags run `autho help` — don't guess them.
 
 ```bash
 autho --version || npm install -g autho@latest
 ```
+
+## Proxy grants
+
+For a shared proxy lease, use the owner's existing proxy settings or run
+`autho proxy exec -- <command>` with the supplied `AUTHO_LEASE_KEY` or
+`--lease-key-file`. Normal calls use automatic routing. To request a mapping
+explicitly, use only approved aliases, for example `Autho-Secrets: key1,key2`
+and `Autho-Headers: Authorization,X-API-Key`. For a query destination use
+`Autho-Query: api_key`. Keep TLS verification enabled. Never print proxy URLs,
+environment variables, grant keys or credentials, or use verbose HTTP tracing.
+
+For an owner-pinned single operation, use `autho proxy request` or pipe a JSON
+object into `autho proxy request --stdin`. Check the returned `status`.
+On denial, check with the owner. Never fall back to vault unlock or raw reads.
 
 ## Unlocking without prompts
 
@@ -34,7 +48,7 @@ autho file encrypt --input creds.json          # → creds.json.autho; decrypt n
 autho files encrypt --input ./dir              # → dir.autho-folder
 ```
 
-## Injecting secrets (preferred)
+## Injecting secrets when the child needs raw values
 
 Keep values out of your context, logs and shell history: inject them into the process that needs them.
 
