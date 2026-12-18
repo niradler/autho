@@ -77,10 +77,27 @@ test("persistent proxy routes multiple grants, headers, query controls and binar
       { secret: "two", query: "token", automatic: false },
     ],
   };
+  const clientCert = join(directory, "client.pem");
+  const clientKey = join(directory, "client.key");
+  const generated = Bun.spawnSync(["openssl", "req", "-config", "-", "-x509", "-newkey", "rsa:2048",
+    "-nodes", "-days", "1", "-subj", "/CN=proxy-client", "-keyout", clientKey, "-out", clientCert],
+    { stdin: Buffer.from("[req]\ndistinguished_name=dn\n[dn]\n"), timeout: 10000, stderr: "pipe" });
+  expect(generated.exitCode).toBe(0);
+  const mutual = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    tls: { cert: Bun.file(cert), key: Bun.file(config + ".key"), ca: Bun.file(clientCert), requestCert: true, rejectUnauthorized: true },
+    fetch(req) {
+      return new Response(req.headers.get("authorization") === "Bearer " + first ? "verified" : "denied");
+    },
+  });
   const settings = JSON.parse(readFileSync(config, "utf8"));
-  settings.routes = [rule, { ...rule, protocol: "http", name: "plain" }];
+  settings.routes = [
+    rule, { ...rule, protocol: "http", name: "plain" },
+    { ...rule, name: "mutual", port: mutual.port, path: "/authenticated", certFile: clientCert, keyFile: clientKey },
+    { ...rule, name: "no-client", port: mutual.port, path: "/missing" },
+  ];
   writeFileSync(config, JSON.stringify(settings));
-  expect(owner("proxy", "check", "--config", config).routes).toEqual(["api", "plain"]);
+  expect(owner("proxy", "check", "--config", config).routes).toEqual(["api", "plain", "mutual", "no-client"]);
   const daemon = Bun.spawn([...base, "proxy", "serve", "--config", config], { env, stdout: "pipe", stderr: "pipe" });
   try {
     const until = Date.now() + 5000;
@@ -120,6 +137,16 @@ test("persistent proxy routes multiple grants, headers, query controls and binar
       expect((await call(other.leaseKey, path)).toString()).toBe("403");
     }
     expect(seen.length).toBe(4);
+    expect((await call(key, "/authenticated", [], undefined, mutual.port)).toString()).toBe("verified200");
+    expect((await call(key, "/missing", [], undefined, mutual.port)).toString()).toBe("502");
+    const concurrent = await Promise.all(Array.from({ length: 12 }, async (_, i) => {
+      const allowed = i % 2 === 0;
+      const result = await call(allowed ? key : other.leaseKey, "/v1/parallel?autho-secrets=two&autho-query=token");
+      return result.toString() === (allowed ? "ok200" : "403");
+    }));
+    expect(concurrent.every(Boolean)).toBe(true);
+    expect(seen.length).toBe(10);
+    for (const hit of seen.slice(4)) expect(hit).toMatchObject({ path: "/v1/parallel", auth: false, query: true, leaked: false });
     expect((await call(key, "/v1/echo")).toString()).toBe("502");
     expect((await call(key, "/v1/events")).toString()).toBe("data: one\n\ndata: two\n\n200");
     const upgraded = await call(key, "/v1/socket", ["--http1.1", "-H", "Connection: Upgrade", "-H", "Upgrade: websocket",
@@ -200,6 +227,7 @@ test("persistent proxy routes multiple grants, headers, query controls and binar
   } finally {
     daemon.kill();
     await daemon.exited;
+    mutual.stop(true);
     upstream.stop(true);
   }
 }, 45000);
