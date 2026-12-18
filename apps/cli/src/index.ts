@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 
+import { requireSupportedBun } from "../../../packages/core/src/runtime.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
@@ -810,6 +811,7 @@ function help(): string {
 }
 
 async function main(): Promise<void> {
+  requireSupportedBun();
   // Internal: detached helper spawned by the TUI to clear a copied secret after exit.
   if (process.argv[2] === CLEAR_COMMAND) {
     await runDetachedClear(process.argv[3]);

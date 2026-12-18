@@ -5,7 +5,7 @@ description: Use autho, a local-first secret manager for coding agents and human
 
 # autho
 
-Encrypted local vault (npm `autho`, needs Bun ≥ 1.3.10). This file covers how to use it well; for exact flags run `autho help` — don't guess them.
+Encrypted local vault (npm `autho`, needs Bun ≥ 1.4.4). This file covers how to use it well; for exact flags run `autho help` — don't guess them.
 
 ```bash
 autho --version || npm install -g autho@latest

@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 
+import { requireSupportedBun } from "../../../packages/core/src/runtime.ts";
 import { resolve } from "node:path";
 
 import {
@@ -42,6 +43,7 @@ function getString(options: Record<string, string | boolean>, key: string): stri
 }
 
 async function main(): Promise<void> {
+  requireSupportedBun();
   const args = parseArgs(process.argv.slice(2));
   const [command] = args.positionals;
 

@@ -64,7 +64,7 @@ Current at-rest boundary for this release:
 
 ## Requirements
 
-- Bun `1.3.10` or newer
+- Bun `1.4.4` or newer
 - Windows, macOS, or Linux
 
 ## Quick Start

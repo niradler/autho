@@ -2,6 +2,7 @@
 
 ## Run one listener for multiple leases
 
+Use Bun 1.4.4 or newer. Earlier releases can drop HTTPS WebSocket upgrade replies.
 Run these commands as the vault owner in a private directory. Keep the vault,
 daemon admin state, OS keyring, config and private keys inaccessible to agents.
 Use separate OS accounts or equivalent isolation for untrusted code.
